@@ -1,0 +1,59 @@
+# Funny comments for extreme Performance Scores.
+# Scores use the VALORANT Performance Score from 0 to 500.
+# A score ABOVE high_threshold gets a "high" comment.
+# A score BELOW low_threshold gets a "low" comment.
+# Edit, add or remove lines freely. The bot reads this file on each post.
+# Lines that start with # are ignored.
+
+[settings]
+high_threshold = 400
+low_threshold = 200
+
+# Comments for any tracked player with a score above high_threshold.
+[high]
+Certified lobby terror. Someone check their PC for smoke.
+That was not a game. That was a highlight reel.
+Put this performance in a museum.
+The enemy team has filed a missing person report.
+Somebody call the fire department. They were cooking.
+The scoreboard is glowing. So is their rank.
+Aim so sharp it should come with a warning label.
+They queued for VALORANT and left with a victory lap.
+I have seen aimbots with less confidence.
+The enemy team is probably writing a complaint right now.
+That is not a player. That is a boss fight.
+Somebody give this person a cape.
+
+# Comments for any tracked player with a score below low_threshold.
+[low]
+That was a rough one. We will not tell anyone.
+This one goes in the 'we do not talk about it' folder.
+They queued for VALORANT. The enemy queued for target practice.
+Statistically, someone has to have a bad game. Today, it was them.
+At least the respawn timer worked.
+They were doing a pacifist run. Very committed.
+The carry is in another lobby.
+Even the Spike is asking for a new teammate.
+The keyboard survived. The K/D did not.
+They were playing hide and seek. The enemy kept finding them.
+Somebody check if the mouse is plugged in.
+Next game is the comeback. We believe. Mostly.
+
+# Personal comments for one Discord member.
+# Copy a section below, remove the leading #, and use the member's Discord user ID.
+# You can find the ID with Developer Mode in Discord (right-click a user > Copy User ID).
+#
+# [member:123456789012345678:high]
+# They have done it again. Somebody stop them.
+#
+# [member:123456789012345678:low]
+# That was not the account owner, surely.
+#
+# Per-player comments work the same way, using the Riot ID instead of the user ID.
+# These apply when the player has no linked Discord member with a matching section.
+#
+# [player:Alice#EU1:high]
+# Alice, did you leave your aim in the other game?
+#
+# [player:Alice#EU1:low]
+# Alice, we still love you. Please queue again.
