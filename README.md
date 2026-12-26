@@ -136,6 +136,53 @@ commands after the first start.
 When you add a player, the bot checks the Riot ID and marks the latest games as
 already seen. New games after that point are posted in the announcement channel.
 
+## Free hosting on Render with Neon
+
+A Render free web service has no persistent disk. Local files are lost on
+every restart or redeploy. Use a free Neon Postgres database for the data
+instead.
+
+1. Install the Neon CLI and sign in: `npm i -g neon@latest`, then
+   `neon login`.
+2. In the `valorant-tracker-bot` folder, link your Neon project:
+   `neon init -y --org-id <org-id> --project-id <project-id>`. This writes
+   `DATABASE_URL` to `.env`.
+3. Copy your local data to Neon: `python scripts/migrate_to_neon.py`. The
+   script keeps existing rows, so it is safe to run again.
+4. Push the code to a Git repository and create a **Web Service** on Render
+   with the free instance type. Use these settings:
+   - Build command: `pip install -r requirements.txt`
+   - Start command: `python bot.py`
+5. In the Render dashboard, add `DISCORD_TOKEN`, `HENRIK_API_KEY`, and
+   `DATABASE_URL` under **Environment**. Get the value of `DATABASE_URL` from
+   the Neon console or from the **Connect** button of your Neon project. Do
+   not commit `.env` to Git.
+
+The bot starts a small health page on the `PORT` that Render sets (default
+`8080`). `GET /` and `GET /health` return `{"status": "ok", "bot": "..."}`.
+
+Important: a Render free web service sleeps after 15 minutes without incoming
+HTTP or WebSocket traffic. A Discord bot only makes outgoing connections, so
+it goes offline while it sleeps. Use a free pinger to call the health page
+every 10 minutes:
+
+1. Deploy the bot and open `https://<your-service>.onrender.com/health` in a
+   browser. It must show `{"status": "ok", ...}`. The first load takes about
+   a minute while Render wakes the service.
+2. Create a free account at <https://cron-job.org>.
+3. Create a cron job with the URL
+   `https://<your-service>.onrender.com/health`, method `GET`, and schedule
+   **every 10 minutes**. Save it.
+4. Check the job history after a few runs. Each run must show HTTP status
+   `200`.
+
+UptimeRobot (<https://uptimerobot.com>) also works. Add an HTTP(s) monitor
+with the same URL and a 10-minute interval. The free plan gives 750 instance
+hours per month, which is enough for one bot that runs all month.
+
+Edit `comments.txt` in Git, not in the Render dashboard. The dashboard edit is
+lost on the next restart.
+
 ## Configuration
 
 | Variable | Required | Default | Notes |
@@ -147,8 +194,11 @@ already seen. New games after that point are posted in the announcement channel.
 | `POLL_INTERVAL_SECONDS` | No | `300` | How often the bot checks match history. Minimum `60`. |
 | `HISTORY_LIMIT` | No | `10` | Recent games fetched when `/track add` skips old games. Range `1`–`10`. |
 | `POLL_HISTORY_LIMIT` | No | `2` | Recent games checked per player on each poll. Range `1`–`10`. Keep at `1`–`2` for the free API key. |
-| `DATABASE_PATH` | No | `data/valorant_tracker.db` | SQLite file for players, settings, and stats. |
+| `DATABASE_PATH` | No | `data/valorant_tracker.db` | SQLite file for players, settings, and stats. Ignored when `DATABASE_URL` is set. |
+| `DATABASE_URL` | No | — | Postgres connection string (Neon). When set, the bot stores all data in Postgres. |
 | `COMMENTS_FILE` | No | `comments.txt` | Text file with funny comments for extreme Performance Scores. |
+| `HOST` | No | `0.0.0.0` | Address the health page listens on. Keep `0.0.0.0` on Render. |
+| `PORT` | No | `8080` | Port for the health page. Render sets `PORT` itself. |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
 
 The free HenrikDev key has a limit of 30 requests per minute and a 300-second

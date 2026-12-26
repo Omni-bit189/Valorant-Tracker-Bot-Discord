@@ -8,6 +8,7 @@ from discord.ext import commands
 from valorant_bot.cogs.tracker import TrackerCog
 from valorant_bot.config import ConfigError, Settings, load_settings
 from valorant_bot.database import Database
+from valorant_bot.health import start_health_server
 from valorant_bot.provider import HenrikDevClient
 from valorant_bot.service import TrackerService
 
@@ -23,7 +24,11 @@ class ValorantTrackerBot(commands.Bot):
             help_command=None,
         )
         self.settings = settings
-        self.db = Database(settings.database_path)
+        self._health_runner = None
+        if settings.database_url:
+            self.db = Database(url=settings.database_url)
+        else:
+            self.db = Database(settings.database_path)
         self.provider = HenrikDevClient(
             settings.henrik_api_key, settings.provider_base_url
         )
@@ -35,6 +40,10 @@ class ValorantTrackerBot(commands.Bot):
         )
 
     async def setup_hook(self) -> None:
+        # Start the health page first so Render sees an open port at boot.
+        self._health_runner = await start_health_server(
+            self, self.settings.health_host, self.settings.health_port
+        )
         await self.add_cog(
             TrackerCog(self, self.db, self.service, self.settings)
         )
@@ -48,6 +57,9 @@ class ValorantTrackerBot(commands.Bot):
         try:
             await self.provider.close()
         finally:
+            if self._health_runner is not None:
+                await self._health_runner.cleanup()
+                self._health_runner = None
             self.db.close()
             await super().close()
 

@@ -5,9 +5,88 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
+
+import psycopg
+from psycopg.rows import dict_row
 
 from .stats import MatchSummary, RiotId
+
+_INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
+
+
+class _PostgresConnection:
+    """Adapter so the rest of the code uses the same SQL for both DBs."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._in_transaction = False
+        self._conn = self._connect()
+
+    def _connect(self) -> Any:
+        # Neon's pooled URL uses PgBouncer. Prepared statements can fail with
+        # transaction pooling, so turn them off for this small bot.
+        return psycopg.connect(
+            self._url,
+            row_factory=dict_row,
+            autocommit=True,
+            prepare_threshold=None,
+            connect_timeout=15,
+        )
+
+    def _reconnect(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        self._conn = self._connect()
+
+    @staticmethod
+    def _sql(sql: str) -> str:
+        return sql.replace("?", "%s")
+
+    def execute(self, sql: str, params: Iterable[Any] = ()) -> Any:
+        # A statement outside a `with` block is a single read. After an idle
+        # disconnect it is safe to reconnect and run it once more.
+        try:
+            return self._conn.execute(self._sql(sql), tuple(params))
+        except psycopg.OperationalError:
+            if self._in_transaction:
+                raise
+            self._reconnect()
+            return self._conn.execute(self._sql(sql), tuple(params))
+
+    def executemany(self, sql: str, seq: Iterable[Iterable[Any]]) -> None:
+        with self._conn.cursor() as cursor:
+            cursor.executemany(self._sql(sql), seq)
+
+    def executescript(self, script: str) -> None:
+        with self._conn.cursor() as cursor:
+            cursor.execute(script)
+
+    def __enter__(self) -> "_PostgresConnection":
+        # Neon closes idle connections when its compute sleeps. Check the link
+        # before a transaction, so the whole block uses one live connection.
+        try:
+            self._conn.execute("SELECT 1")
+        except psycopg.OperationalError:
+            self._reconnect()
+        self._conn.execute("BEGIN")
+        self._in_transaction = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._in_transaction = False
+        if exc_type is None:
+            self._conn.execute("COMMIT")
+            return
+        try:
+            self._conn.execute("ROLLBACK")
+        except psycopg.OperationalError:
+            pass
+
+    def close(self) -> None:
+        self._conn.close()
 
 
 class DuplicatePlayerError(Exception):
@@ -83,102 +162,204 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS guild_config (
+    guild_id INTEGER PRIMARY KEY,
+    channel_id INTEGER,
+    allowed_modes TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tracked_players (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    riot_id TEXT NOT NULL,
+    riot_key TEXT NOT NULL,
+    region TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    discord_user_id INTEGER,
+    puuid TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(guild_id, riot_key)
+);
+
+CREATE TABLE IF NOT EXISTS processed_matches (
+    guild_id INTEGER NOT NULL,
+    match_id TEXT NOT NULL,
+    processed_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, match_id)
+);
+
+CREATE TABLE IF NOT EXISTS matches (
+    guild_id INTEGER NOT NULL,
+    match_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    started_at_ts INTEGER NOT NULL,
+    map_name TEXT NOT NULL,
+    queue_name TEXT NOT NULL,
+    rounds INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, match_id)
+);
+
+CREATE TABLE IF NOT EXISTS player_matches (
+    guild_id INTEGER NOT NULL,
+    match_id TEXT NOT NULL,
+    riot_key TEXT NOT NULL,
+    riot_id TEXT NOT NULL,
+    puuid TEXT,
+    agent TEXT NOT NULL,
+    team_id TEXT,
+    result TEXT NOT NULL,
+    team_score INTEGER,
+    enemy_score INTEGER,
+    kills INTEGER NOT NULL,
+    deaths INTEGER NOT NULL,
+    assists INTEGER NOT NULL,
+    score INTEGER NOT NULL,
+    rounds INTEGER NOT NULL,
+    acs INTEGER,
+    adr INTEGER,
+    headshots INTEGER NOT NULL,
+    bodyshots INTEGER NOT NULL,
+    legshots INTEGER NOT NULL,
+    damage_dealt INTEGER NOT NULL,
+    damage_received INTEGER NOT NULL,
+    tier TEXT,
+    performance_score INTEGER,
+    PRIMARY KEY (guild_id, match_id, riot_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_matches_guild_riot
+    ON player_matches(guild_id, riot_key);
+CREATE INDEX IF NOT EXISTS idx_tracked_players_discord
+    ON tracked_players(guild_id, discord_user_id);
+"""
+
+# Discord IDs do not fit in a 32-bit INTEGER, so Postgres uses BIGINT.
+_POSTGRES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS guild_config (
+    guild_id BIGINT PRIMARY KEY,
+    channel_id BIGINT,
+    allowed_modes TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tracked_players (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    riot_id TEXT NOT NULL,
+    riot_key TEXT NOT NULL,
+    region TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    discord_user_id BIGINT,
+    puuid TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(guild_id, riot_key)
+);
+
+CREATE TABLE IF NOT EXISTS processed_matches (
+    guild_id BIGINT NOT NULL,
+    match_id TEXT NOT NULL,
+    processed_at TEXT NOT NULL,
+    PRIMARY KEY (guild_id, match_id)
+);
+
+CREATE TABLE IF NOT EXISTS matches (
+    guild_id BIGINT NOT NULL,
+    match_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    started_at_ts BIGINT NOT NULL,
+    map_name TEXT NOT NULL,
+    queue_name TEXT NOT NULL,
+    rounds INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, match_id)
+);
+
+CREATE TABLE IF NOT EXISTS player_matches (
+    guild_id BIGINT NOT NULL,
+    match_id TEXT NOT NULL,
+    riot_key TEXT NOT NULL,
+    riot_id TEXT NOT NULL,
+    puuid TEXT,
+    agent TEXT NOT NULL,
+    team_id TEXT,
+    result TEXT NOT NULL,
+    team_score INTEGER,
+    enemy_score INTEGER,
+    kills INTEGER NOT NULL,
+    deaths INTEGER NOT NULL,
+    assists INTEGER NOT NULL,
+    score INTEGER NOT NULL,
+    rounds INTEGER NOT NULL,
+    acs INTEGER,
+    adr INTEGER,
+    headshots INTEGER NOT NULL,
+    bodyshots INTEGER NOT NULL,
+    legshots INTEGER NOT NULL,
+    damage_dealt INTEGER NOT NULL,
+    damage_received INTEGER NOT NULL,
+    tier TEXT,
+    performance_score INTEGER,
+    PRIMARY KEY (guild_id, match_id, riot_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_matches_guild_riot
+    ON player_matches(guild_id, riot_key);
+CREATE INDEX IF NOT EXISTS idx_tracked_players_discord
+    ON tracked_players(guild_id, discord_user_id);
+"""
+
+
 class Database:
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        if str(self.path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.path), timeout=30)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        url: str | None = None,
+    ) -> None:
+        """Open a Postgres database when url is given, else a SQLite file."""
+        self._is_postgres = bool(url)
+        if self._is_postgres:
+            self.path: Path | None = None
+            self._conn: Any = _PostgresConnection(str(url))
+        else:
+            if path is None:
+                path = "data/valorant_tracker.db"
+            self.path = Path(path)
+            if str(self.path) != ":memory:":
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.path), timeout=30)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
         self._create_schema()
         self._closed = False
 
     def _create_schema(self) -> None:
+        schema = _POSTGRES_SCHEMA if self._is_postgres else _SQLITE_SCHEMA
         with self._conn:
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS guild_config (
-                    guild_id INTEGER PRIMARY KEY,
-                    channel_id INTEGER,
-                    allowed_modes TEXT,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS tracked_players (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER NOT NULL,
-                    riot_id TEXT NOT NULL,
-                    riot_key TEXT NOT NULL,
-                    region TEXT NOT NULL,
-                    platform TEXT NOT NULL,
-                    discord_user_id INTEGER,
-                    puuid TEXT,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(guild_id, riot_key)
-                );
-
-                CREATE TABLE IF NOT EXISTS processed_matches (
-                    guild_id INTEGER NOT NULL,
-                    match_id TEXT NOT NULL,
-                    processed_at TEXT NOT NULL,
-                    PRIMARY KEY (guild_id, match_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS matches (
-                    guild_id INTEGER NOT NULL,
-                    match_id TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    started_at_ts INTEGER NOT NULL,
-                    map_name TEXT NOT NULL,
-                    queue_name TEXT NOT NULL,
-                    rounds INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, match_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS player_matches (
-                    guild_id INTEGER NOT NULL,
-                    match_id TEXT NOT NULL,
-                    riot_key TEXT NOT NULL,
-                    riot_id TEXT NOT NULL,
-                    puuid TEXT,
-                    agent TEXT NOT NULL,
-                    team_id TEXT,
-                    result TEXT NOT NULL,
-                    team_score INTEGER,
-                    enemy_score INTEGER,
-                    kills INTEGER NOT NULL,
-                    deaths INTEGER NOT NULL,
-                    assists INTEGER NOT NULL,
-                    score INTEGER NOT NULL,
-                    rounds INTEGER NOT NULL,
-                    acs INTEGER,
-                    adr INTEGER,
-                    headshots INTEGER NOT NULL,
-                    bodyshots INTEGER NOT NULL,
-                    legshots INTEGER NOT NULL,
-                    damage_dealt INTEGER NOT NULL,
-                    damage_received INTEGER NOT NULL,
-                    tier TEXT,
-                    performance_score INTEGER,
-                    PRIMARY KEY (guild_id, match_id, riot_key)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_player_matches_guild_riot
-                    ON player_matches(guild_id, riot_key);
-                CREATE INDEX IF NOT EXISTS idx_tracked_players_discord
-                    ON tracked_players(guild_id, discord_user_id);
-                """
-            )
+            self._conn.executescript(schema)
         self._ensure_column("guild_config", "allowed_modes", "TEXT")
         self._ensure_column("player_matches", "performance_score", "INTEGER")
 
     def _ensure_column(self, table: str, column: str, column_type: str) -> None:
-        columns = {
-            row["name"]
-            for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
-        }
-        if column in columns:
+        if self._is_postgres:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = ? AND column_name = ?
+                """,
+                (table, column),
+            ).fetchone()
+            found = row is not None
+        else:
+            found = column in {
+                row["name"]
+                for row in self._conn.execute(
+                    f"PRAGMA table_info({table})"
+                ).fetchall()
+            }
+        if found:
             return
         with self._conn:
             self._conn.execute(
@@ -232,7 +413,7 @@ class Database:
                         _utc_now(),
                     ),
                 )
-        except sqlite3.IntegrityError as exc:
+        except _INTEGRITY_ERRORS as exc:
             raise DuplicatePlayerError(
                 f"{riot.display} is already tracked in this server."
             ) from exc
@@ -318,7 +499,7 @@ class Database:
                         current.id,
                     ),
                 )
-        except sqlite3.IntegrityError as exc:
+        except _INTEGRITY_ERRORS as exc:
             raise DuplicatePlayerError(
                 f"{new_riot_id} is already tracked in this server."
             ) from exc
@@ -429,9 +610,10 @@ class Database:
         with self._conn:
             self._conn.executemany(
                 """
-                INSERT OR IGNORE INTO processed_matches
+                INSERT INTO processed_matches
                     (guild_id, match_id, processed_at)
                 VALUES (?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
                 [(guild_id, match_id, now) for match_id in ids],
             )
