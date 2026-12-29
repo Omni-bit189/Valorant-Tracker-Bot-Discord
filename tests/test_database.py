@@ -209,6 +209,58 @@ def test_leaderboard_stores_and_sorts_average_performance_score(db):
     assert rows[1].average_performance == pytest.approx(150.0)
 
 
+def test_leaderboard_only_counts_competitive_matches(db):
+    _add_pair(db)
+    competitive = parse_match(make_match(match_id="comp"))
+    unrated = parse_match(make_match(match_id="unrated", queue_name="Unrated"))
+    assert competitive is not None and unrated is not None
+    db.save_match(GUILD, competitive)
+    db.save_match(GUILD, unrated)
+    rows = db.get_leaderboard(GUILD, 30, now_ts=BASE_TS + 10)
+    assert [(row.riot_id, row.games) for row in rows] == [
+        ("Alice#EU1", 1),
+        ("Bob#EU1", 1),
+    ]
+
+
+def test_comment_thresholds_are_saved_per_guild(db):
+    assert db.get_comment_thresholds(GUILD) == (None, None)
+    db.set_comment_thresholds(GUILD, high_threshold=350, low_threshold=250)
+    assert db.get_comment_thresholds(GUILD) == (350, 250)
+    db.set_comment_thresholds(GUILD, high_threshold=380)
+    assert db.get_comment_thresholds(GUILD) == (380, 250)
+    assert db.get_comment_thresholds(GUILD + 1) == (None, None)
+    db.set_comment_thresholds(GUILD, high_threshold=999, low_threshold=-5)
+    assert db.get_comment_thresholds(GUILD) == (500, 0)
+
+
+def test_player_comments_can_be_added_listed_and_removed(db):
+    first_id = db.add_player_comment(
+        GUILD, "Alice#EU1", "high", "Great game!"
+    )
+    second_id = db.add_player_comment(
+        GUILD, "alice#eu1", "low", "Rough game!"
+    )
+    db.add_player_comment(GUILD + 1, "Alice#EU1", "high", "Other server")
+    assert first_id > 0
+    assert second_id > first_id
+
+    comments = db.list_player_comments(GUILD)
+    assert [(c.riot_key, c.tier, c.comment) for c in comments] == [
+        ("alice#eu1", "high", "Great game!"),
+        ("alice#eu1", "low", "Rough game!"),
+    ]
+    assert len(db.list_player_comments(GUILD, "ALICE#EU1")) == 2
+
+    assert db.remove_player_comments(GUILD, "alice#eu1", tier="high") == 1
+    assert [c.tier for c in db.list_player_comments(GUILD)] == ["low"]
+    assert db.remove_player_comments(
+        GUILD, "alice#eu1", comment="Rough game!"
+    ) == 1
+    assert db.list_player_comments(GUILD) == []
+    assert len(db.list_player_comments(GUILD + 1)) == 1
+
+
 def test_save_match_ignores_incomplete_and_untracked_matches(db):
     alice = db.add_player(GUILD, ALICE, "eu", "pc")
     assert db.save_match(

@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from ..comments import load_comments
+from ..comments import apply_guild_comments, load_comments
 from ..config import Settings
 from ..database import Database, DuplicatePlayerError, TrackedPlayer
 from ..embeds import (
@@ -125,6 +125,12 @@ class TrackerCog(commands.Cog):
         description="Track VALORANT games for server members.",
         guild_only=True,
     )
+    comments = app_commands.Group(
+        name="comments",
+        description="Manage match result comments for this server.",
+        parent=track,
+        default_permissions=discord.Permissions(manage_guild=True),
+    )
 
     def __init__(
         self,
@@ -200,6 +206,13 @@ class TrackerCog(commands.Cog):
             return False
 
         comments = load_comments(self.settings.comments_file)
+        high_threshold, low_threshold = self.db.get_comment_thresholds(guild_id)
+        comments = apply_guild_comments(
+            comments,
+            high_threshold=high_threshold,
+            low_threshold=low_threshold,
+            player_comments=self.db.list_player_comments(guild_id),
+        )
         embed = build_match_embed(match, tracked_players, comments=comments)
         mentions = [
             f"<@{player.discord_user_id}>"
@@ -540,6 +553,141 @@ class TrackerCog(commands.Cog):
         if len(players) > 40:
             embed.set_footer(text="Showing the first 40 tracked players.")
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @comments.command(
+        name="thresholds",
+        description="View or change the comment score thresholds for this server.",
+    )
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(
+        high_threshold="Show high comments above this score (0-500)",
+        low_threshold="Show low comments below this score (0-500)",
+    )
+    async def comments_thresholds(
+        self,
+        interaction: discord.Interaction,
+        high_threshold: app_commands.Range[int, 0, 500] | None = None,
+        low_threshold: app_commands.Range[int, 0, 500] | None = None,
+    ) -> None:
+        guild = _require_manager(interaction)
+        current_high, current_low = self.db.get_comment_thresholds(guild.id)
+        if current_high is None or current_low is None:
+            file_book = load_comments(self.settings.comments_file)
+            if current_high is None:
+                current_high = file_book.high_threshold
+            if current_low is None:
+                current_low = file_book.low_threshold
+
+        if high_threshold is None and low_threshold is None:
+            await interaction.response.send_message(
+                f"Comment thresholds: high above **{current_high}**, "
+                f"low below **{current_low}**.",
+                ephemeral=True,
+            )
+            return
+
+        self.db.set_comment_thresholds(
+            guild.id,
+            high_threshold=high_threshold,
+            low_threshold=low_threshold,
+        )
+        updated_high, updated_low = self.db.get_comment_thresholds(guild.id)
+        if updated_high is None:
+            updated_high = current_high
+        if updated_low is None:
+            updated_low = current_low
+        await interaction.response.send_message(
+            f"Comment thresholds updated: high above **{updated_high}**, "
+            f"low below **{updated_low}**.",
+            ephemeral=True,
+        )
+
+    @comments.command(
+        name="add",
+        description="Add a custom comment for a player in this server.",
+    )
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(
+        player="Riot ID to add a comment for, for example Player#EU1",
+        comment="Comment text to show on match results",
+        tier="Show the comment for high or low scores",
+    )
+    @app_commands.choices(
+        tier=[
+            app_commands.Choice(name="High score", value="high"),
+            app_commands.Choice(name="Low score", value="low"),
+        ]
+    )
+    async def comments_add(
+        self,
+        interaction: discord.Interaction,
+        player: str,
+        comment: str,
+        tier: app_commands.Choice[str],
+    ) -> None:
+        guild = _require_manager(interaction)
+        try:
+            riot = parse_riot_id(player)
+        except RiotIdError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        text = comment.strip()
+        if not text:
+            await interaction.response.send_message(
+                "The comment cannot be empty.", ephemeral=True
+            )
+            return
+        self.db.add_player_comment(guild.id, riot.key, tier.value, text)
+        await interaction.response.send_message(
+            f"Added a {tier.value} comment for **{riot.display}**.",
+            ephemeral=True,
+        )
+
+    @comments.command(
+        name="remove",
+        description="Remove custom comments for a player in this server.",
+    )
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(
+        player="Riot ID to remove comments for, for example Player#EU1",
+        tier="Only remove comments from this tier",
+        comment="Only remove this exact comment",
+    )
+    @app_commands.choices(
+        tier=[
+            app_commands.Choice(name="High score", value="high"),
+            app_commands.Choice(name="Low score", value="low"),
+        ]
+    )
+    async def comments_remove(
+        self,
+        interaction: discord.Interaction,
+        player: str,
+        tier: app_commands.Choice[str] | None = None,
+        comment: str | None = None,
+    ) -> None:
+        guild = _require_manager(interaction)
+        try:
+            riot = parse_riot_id(player)
+        except RiotIdError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+        removed = self.db.remove_player_comments(
+            guild.id,
+            riot.key,
+            tier=tier.value if tier else None,
+            comment=comment,
+        )
+        if removed == 0:
+            await interaction.response.send_message(
+                f"No matching custom comments found for **{riot.display}**.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            f"Removed {removed} custom comment(s) for **{riot.display}**.",
+            ephemeral=True,
+        )
 
     @track.command(
         name="matches", description="Show recent VALORANT stats for a tracked player."

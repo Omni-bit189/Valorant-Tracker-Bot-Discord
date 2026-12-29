@@ -6,8 +6,8 @@
 # Lines that start with # are ignored.
 
 [settings]
-high_threshold = 400
-low_threshold = 200
+high_threshold = 350
+low_threshold = 250
 
 # Comments for any tracked player with a score above high_threshold.
 [high]

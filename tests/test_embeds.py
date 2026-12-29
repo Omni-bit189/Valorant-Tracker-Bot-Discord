@@ -130,9 +130,10 @@ def test_leaderboard_embed_formats_rows_and_empty_state():
     )
     embed = build_leaderboard_embed([row], 30)
     assert "last 30 day(s)" in embed.title
+    assert "Competitive games only" in embed.description
     assert len(embed.fields) == 1
     field = embed.fields[0]
-    assert field.name == "#1 Alice#EU1"
+    assert field.name == "🥇 #1 Alice#EU1"
     for expected in ["10 games", "60% win rate", "K/D 1.50", "ACS 220", "ADR 150", "HS 32%"]:
         assert expected in field.value
     assert "Avg Score" not in field.value
@@ -155,6 +156,33 @@ def test_leaderboard_embed_formats_rows_and_empty_state():
     )
     scored = build_leaderboard_embed([scored_row], 30)
     assert "Avg Score 246" in scored.fields[0].value
+
+
+def test_leaderboard_embed_marks_top_three_with_medals():
+    rows = [
+        LeaderboardRow(
+            riot_id=f"Player{i}#EU1",
+            discord_user_id=None,
+            games=1,
+            wins=1,
+            kills=10,
+            deaths=5,
+            assists=2,
+            total_score=2000,
+            total_rounds=20,
+            headshots=10,
+            shots=20,
+            damage=2000,
+        )
+        for i in range(1, 5)
+    ]
+    embed = build_leaderboard_embed(rows, 30)
+    assert [field.name for field in embed.fields] == [
+        "🥇 #1 Player1#EU1",
+        "🥈 #2 Player2#EU1",
+        "🥉 #3 Player3#EU1",
+        "#4 Player4#EU1",
+    ]
 
 
 def test_match_embed_adds_comments_for_extreme_scores():
@@ -205,3 +233,36 @@ def test_match_embed_uses_player_comment_without_member_section():
     )
     embed = build_match_embed(match, [_tracked(ALICE)], comments=comments)
     assert "Player low" in embed.fields[0].value
+
+
+def test_match_embed_shows_kast_first_bloods_and_first_deaths():
+    alice = {
+        "puuid": "puuid-alice",
+        "name": "Alice",
+        "tag": "EU1",
+        "team": "Red",
+    }
+    bob = {
+        "puuid": "puuid-bob",
+        "name": "Bob",
+        "tag": "EU1",
+        "team": "Blue",
+    }
+    raw = make_match(red_rounds=1, blue_rounds=0)
+    raw["rounds"] = [{"id": 0, "first_blood": alice, "stats": []}]
+    raw["kills"] = [
+        {
+            "round": 0,
+            "time_in_round_in_ms": 1000,
+            "killer": alice,
+            "victim": bob,
+            "assistants": [],
+        }
+    ]
+    match = parse_match(raw)
+    assert match is not None
+    embed = build_match_embed(match, [_tracked(ALICE)])
+    value = embed.fields[0].value
+    assert "**100%** KAST" in value
+    assert "**1** First Bloods" in value
+    assert "**0** First Deaths" in value

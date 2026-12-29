@@ -153,3 +153,99 @@ def test_parse_match_reads_queue_id_and_mode_type():
     assert match.queue_id == "competitive"
     assert match.mode_type == "competitive"
     assert match.queue_name == "Competitive"
+
+
+def _round_player(puuid: str, name: str, team: str) -> dict:
+    return {"puuid": puuid, "name": name, "tag": "EU1", "team": team}
+
+
+def test_parse_match_computes_kast_first_bloods_and_first_deaths():
+    players = [
+        make_player(puuid="alice", name="Alice", team_id="Red"),
+        make_player(puuid="bob", name="Bob", team_id="Blue"),
+        make_player(puuid="dan", name="Dan", team_id="Red"),
+        make_player(puuid="cara", name="Cara", team_id="Blue"),
+    ]
+    raw = make_match(players=players, red_rounds=2, blue_rounds=2)
+    alice = _round_player("alice", "Alice", "Red")
+    bob = _round_player("bob", "Bob", "Blue")
+    dan = _round_player("dan", "Dan", "Red")
+    raw["rounds"] = [
+        {"id": 0, "first_blood": alice, "stats": []},
+        {"id": 1, "first_blood": bob, "stats": []},
+        {"id": 2, "first_blood": dan, "stats": []},
+        {"id": 3, "first_blood": None, "stats": []},
+    ]
+    raw["kills"] = [
+        {
+            "round": 0,
+            "time_in_round_in_ms": 1000,
+            "killer": alice,
+            "victim": bob,
+            "assistants": [],
+        },
+        {
+            "round": 1,
+            "time_in_round_in_ms": 500,
+            "killer": bob,
+            "victim": alice,
+            "assistants": [],
+        },
+        {
+            "round": 1,
+            "time_in_round_in_ms": 2000,
+            "killer": dan,
+            "victim": bob,
+            "assistants": [],
+        },
+        {
+            "round": 2,
+            "time_in_round_in_ms": 500,
+            "killer": dan,
+            "victim": bob,
+            "assistants": [alice],
+        },
+    ]
+
+    match = parse_match(raw)
+    assert match is not None
+    stats = {player.puuid: player for player in match.players}
+    assert stats["alice"].kast == 100.0
+    assert stats["alice"].first_bloods == 1
+    assert stats["alice"].first_deaths == 1
+    assert stats["bob"].kast == 50.0
+    assert stats["bob"].first_bloods == 1
+    assert stats["bob"].first_deaths == 2
+    assert stats["dan"].kast == 100.0
+    assert stats["dan"].first_bloods == 1
+    assert stats["dan"].first_deaths == 0
+    assert stats["cara"].kast == 100.0
+    assert stats["cara"].first_bloods == 0
+    assert stats["cara"].first_deaths == 0
+
+
+def test_parse_match_derives_first_blood_from_first_kill_without_round_field():
+    players = [
+        make_player(puuid="alice", name="Alice", team_id="Red"),
+        make_player(puuid="bob", name="Bob", team_id="Blue"),
+    ]
+    raw = make_match(players=players, red_rounds=1, blue_rounds=0)
+    raw["rounds"] = [{"id": 0, "stats": []}]
+    raw["kills"] = [
+        {
+            "round": 0,
+            "kill_time_in_round": 800,
+            "killer_puuid": "alice",
+            "killer_team": "Red",
+            "victim_puuid": "bob",
+            "victim_team": "Blue",
+            "assistants": [],
+        }
+    ]
+    match = parse_match(raw)
+    assert match is not None
+    alice, bob = match.players
+    assert alice.first_bloods == 1
+    assert bob.first_deaths == 1
+    assert alice.kast == 100.0
+    assert bob.kast == 0.0

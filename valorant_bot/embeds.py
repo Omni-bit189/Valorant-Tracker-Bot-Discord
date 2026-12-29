@@ -19,6 +19,12 @@ _RESULT_ICONS = {
     "Unknown": "❔",
 }
 
+_RANK_MEDALS = {
+    1: "🥇",
+    2: "🥈",
+    3: "🥉",
+}
+
 
 def _icon(result: str) -> str:
     return _RESULT_ICONS.get(result, "❔")
@@ -55,11 +61,15 @@ def player_value(
         stats_parts.append(f"**{player.adr}** ADR")
     if player.performance_score is not None:
         stats_parts.append(f"**{player.performance_score}/500** Score")
+    if player.kast is not None:
+        stats_parts.append(f"**{player.kast:.0f}%** KAST")
     second = " • ".join(stats_parts)
 
     third_parts = [f"{player.damage_dealt:,} dmg"]
     if player.headshot_pct is not None:
         third_parts.append(f"{player.headshot_pct:.0f}% HS")
+    third_parts.append(f"**{player.first_bloods}** First Bloods")
+    third_parts.append(f"**{player.first_deaths}** First Deaths")
     third = " • ".join(third_parts)
     if include_profile_link:
         third += f" • [Tracker.gg profile]({player.profile_url})"
@@ -200,7 +210,7 @@ def build_leaderboard_embed(rows: list[LeaderboardRow], days: int) -> discord.Em
         return embed
 
     embed.description = (
-        "Ranked by average Performance Score, then ACS. "
+        "Competitive games only. Ranked by average Performance Score, then ACS. "
         "Games are saved as the bot polls tracked players."
     )
     for index, row in enumerate(rows[:25], start=1):
@@ -220,8 +230,10 @@ def build_leaderboard_embed(rows: list[LeaderboardRow], days: int) -> discord.Em
         value = first_line
         if second_parts:
             value += "\n" + " • ".join(second_parts)
+        medal = _RANK_MEDALS.get(index)
+        field_name = f"{medal + ' ' if medal else ''}#{index} {row.riot_id}"
         embed.add_field(
-            name=f"#{index} {row.riot_id}"[:256],
+            name=field_name[:256],
             value=value[:1024],
             inline=False,
         )

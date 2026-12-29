@@ -6,6 +6,7 @@ from pathlib import Path
 from valorant_bot.comments import (
     CommentBook,
     CommentPool,
+    apply_guild_comments,
     load_comments,
     parse_comments,
 )
@@ -109,6 +110,39 @@ def test_load_comments_reads_file_and_falls_back_when_missing(tmp_path):
     assert fallback.low
     assert fallback.high_threshold == 400
     assert fallback.low_threshold == 200
+
+
+def test_apply_guild_comments_overrides_thresholds_and_player_pools():
+    base = CommentBook(
+        high=("General high",),
+        low=("General low",),
+        players={"alice#eu1": CommentPool(high=("File high",))},
+        high_threshold=400,
+        low_threshold=200,
+    )
+    custom = [
+        {
+            "riot_key": "alice#eu1",
+            "tier": "high",
+            "comment": "Discord high",
+        },
+        {
+            "riot_key": "alice#eu1",
+            "tier": "low",
+            "comment": "Discord low",
+        },
+    ]
+    book = apply_guild_comments(
+        base,
+        high_threshold=350,
+        low_threshold=250,
+        player_comments=custom,
+    )
+    assert book.high_threshold == 350
+    assert book.low_threshold == 250
+    assert book.players["alice#eu1"].high == ("Discord high", "File high")
+    assert book.players["alice#eu1"].low == ("Discord low",)
+    assert book.high == ("General high",)
 
 
 def test_shipped_comments_file_is_valid():

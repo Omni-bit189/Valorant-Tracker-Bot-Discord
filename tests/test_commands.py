@@ -31,6 +31,14 @@ def test_track_group_exposes_expected_commands():
         "matches",
         "leaderboard",
         "status",
+        "comments",
+    }
+    comments = group.get_command("comments")
+    assert isinstance(comments, app_commands.Group)
+    assert {command.name for command in comments.commands} == {
+        "thresholds",
+        "add",
+        "remove",
     }
 
 
@@ -57,6 +65,7 @@ async def test_cog_registers_the_track_group_on_the_command_tree(tmp_path):
             "matches",
             "leaderboard",
             "status",
+            "comments",
         ]:
             assert group.get_command(name) is not None
 

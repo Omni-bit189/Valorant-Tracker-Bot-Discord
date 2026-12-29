@@ -115,6 +115,15 @@ class TrackedPlayer:
 
 
 @dataclass(frozen=True)
+class PlayerComment:
+    id: int
+    guild_id: int
+    riot_key: str
+    tier: str
+    comment: str
+
+
+@dataclass(frozen=True)
 class LeaderboardRow:
     riot_id: str
     discord_user_id: int | None
@@ -167,6 +176,8 @@ CREATE TABLE IF NOT EXISTS guild_config (
     guild_id INTEGER PRIMARY KEY,
     channel_id INTEGER,
     allowed_modes TEXT,
+    comment_high_threshold INTEGER,
+    comment_low_threshold INTEGER,
     updated_at TEXT NOT NULL
 );
 
@@ -233,6 +244,18 @@ CREATE INDEX IF NOT EXISTS idx_player_matches_guild_riot
     ON player_matches(guild_id, riot_key);
 CREATE INDEX IF NOT EXISTS idx_tracked_players_discord
     ON tracked_players(guild_id, discord_user_id);
+
+CREATE TABLE IF NOT EXISTS player_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    riot_key TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    comment TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_comments_guild_riot
+    ON player_comments(guild_id, riot_key);
 """
 
 # Discord IDs do not fit in a 32-bit INTEGER, so Postgres uses BIGINT.
@@ -241,6 +264,8 @@ CREATE TABLE IF NOT EXISTS guild_config (
     guild_id BIGINT PRIMARY KEY,
     channel_id BIGINT,
     allowed_modes TEXT,
+    comment_high_threshold INTEGER,
+    comment_low_threshold INTEGER,
     updated_at TEXT NOT NULL
 );
 
@@ -307,6 +332,18 @@ CREATE INDEX IF NOT EXISTS idx_player_matches_guild_riot
     ON player_matches(guild_id, riot_key);
 CREATE INDEX IF NOT EXISTS idx_tracked_players_discord
     ON tracked_players(guild_id, discord_user_id);
+
+CREATE TABLE IF NOT EXISTS player_comments (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL,
+    riot_key TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    comment TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_comments_guild_riot
+    ON player_comments(guild_id, riot_key);
 """
 
 
@@ -339,6 +376,8 @@ class Database:
         with self._conn:
             self._conn.executescript(schema)
         self._ensure_column("guild_config", "allowed_modes", "TEXT")
+        self._ensure_column("guild_config", "comment_high_threshold", "INTEGER")
+        self._ensure_column("guild_config", "comment_low_threshold", "INTEGER")
         self._ensure_column("player_matches", "performance_score", "INTEGER")
 
     def _ensure_column(self, table: str, column: str, column_type: str) -> None:
@@ -593,6 +632,139 @@ class Database:
         cleaned = [str(mode).lower() for mode in modes if mode]
         return cleaned or None
 
+    def set_comment_thresholds(
+        self,
+        guild_id: int,
+        high_threshold: int | None = None,
+        low_threshold: int | None = None,
+    ) -> None:
+        """Save server-specific comment thresholds in the 0-500 score range."""
+        if high_threshold is None and low_threshold is None:
+            return
+        current_high, current_low = self.get_comment_thresholds(guild_id)
+        if high_threshold is not None:
+            current_high = max(0, min(500, int(high_threshold)))
+        if low_threshold is not None:
+            current_low = max(0, min(500, int(low_threshold)))
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO guild_config
+                    (guild_id, comment_high_threshold, comment_low_threshold,
+                     updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    comment_high_threshold = excluded.comment_high_threshold,
+                    comment_low_threshold = excluded.comment_low_threshold,
+                    updated_at = excluded.updated_at
+                """,
+                (guild_id, current_high, current_low, _utc_now()),
+            )
+
+    def get_comment_thresholds(
+        self, guild_id: int
+    ) -> tuple[int | None, int | None]:
+        row = self._conn.execute(
+            """
+            SELECT comment_high_threshold, comment_low_threshold
+            FROM guild_config WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ).fetchone()
+        if row is None:
+            return None, None
+        high = row["comment_high_threshold"]
+        low = row["comment_low_threshold"]
+        return (
+            int(high) if high is not None else None,
+            int(low) if low is not None else None,
+        )
+
+    def add_player_comment(
+        self,
+        guild_id: int,
+        riot_key: str,
+        tier: str,
+        comment: str,
+    ) -> int:
+        tier_value = tier.strip().lower()
+        if tier_value not in ("high", "low"):
+            raise ValueError("Comment tier must be 'high' or 'low'.")
+        comment_value = comment.strip()
+        if not comment_value:
+            raise ValueError("Comment text cannot be empty.")
+        key = riot_key.strip().casefold()
+        row = self._conn.execute(
+            """
+            INSERT INTO player_comments
+                (guild_id, riot_key, tier, comment, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (guild_id, key, tier_value, comment_value, _utc_now()),
+        ).fetchone()
+        return int(row["id"]) if row is not None else 0
+
+    def list_player_comments(
+        self,
+        guild_id: int,
+        riot_key: str | None = None,
+    ) -> list[PlayerComment]:
+        if riot_key is None:
+            rows = self._conn.execute(
+                """
+                SELECT id, guild_id, riot_key, tier, comment
+                FROM player_comments
+                WHERE guild_id = ?
+                ORDER BY id
+                """,
+                (guild_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT id, guild_id, riot_key, tier, comment
+                FROM player_comments
+                WHERE guild_id = ? AND riot_key = ?
+                ORDER BY id
+                """,
+                (guild_id, riot_key.strip().casefold()),
+            ).fetchall()
+        return [
+            PlayerComment(
+                id=int(row["id"]),
+                guild_id=int(row["guild_id"]),
+                riot_key=str(row["riot_key"]),
+                tier=str(row["tier"]),
+                comment=str(row["comment"]),
+            )
+            for row in rows
+        ]
+
+    def remove_player_comments(
+        self,
+        guild_id: int,
+        riot_key: str,
+        *,
+        tier: str | None = None,
+        comment: str | None = None,
+    ) -> int:
+        clauses = ["guild_id = ?", "riot_key = ?"]
+        params: list[Any] = [guild_id, riot_key.strip().casefold()]
+        if tier is not None:
+            tier_value = tier.strip().lower()
+            if tier_value not in ("high", "low"):
+                raise ValueError("Comment tier must be 'high' or 'low'.")
+            clauses.append("tier = ?")
+            params.append(tier_value)
+        if comment is not None:
+            clauses.append("comment = ?")
+            params.append(comment.strip())
+        sql = "DELETE FROM player_comments WHERE " + " AND ".join(clauses)
+        with self._conn:
+            cursor = self._conn.execute(sql, params)
+            return max(0, int(cursor.rowcount or 0))
+
     def is_match_processed(self, guild_id: int, match_id: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM processed_matches WHERE guild_id = ? AND match_id = ?",
@@ -757,6 +929,7 @@ class Database:
             JOIN matches AS m
               ON m.guild_id = pm.guild_id AND m.match_id = pm.match_id
             WHERE pm.guild_id = ? AND m.started_at_ts >= ?
+              AND LOWER(m.queue_name) = 'competitive'
             GROUP BY pm.riot_key, tp.riot_id, tp.discord_user_id
             """,
             (guild_id, cutoff),

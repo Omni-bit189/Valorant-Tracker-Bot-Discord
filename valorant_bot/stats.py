@@ -77,6 +77,9 @@ class PlayerMatchStats:
     damage_received: int
     tier: str | None
     performance_score: int | None = None
+    kast: float | None = None
+    first_bloods: int = 0
+    first_deaths: int = 0
 
     @property
     def profile_url(self) -> str:
@@ -85,6 +88,10 @@ class PlayerMatchStats:
     @property
     def kd(self) -> float:
         return self.kills / self.deaths if self.deaths else float(self.kills)
+
+    @property
+    def kast_pct(self) -> float | None:
+        return self.kast
 
 
 @dataclass(frozen=True)
@@ -209,6 +216,220 @@ def _parse_started_at(value: str) -> tuple[str, int]:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return value, int(parsed.timestamp())
+
+
+_TRADE_WINDOW_MS = 5000
+
+
+@dataclass(frozen=True)
+class _KillEvent:
+    round_id: int
+    time_ms: int | None
+    order: int
+    killer_puuid: str
+    victim_puuid: str
+    assistant_puuids: tuple[str, ...]
+    killer_team: str
+    victim_team: str
+
+
+def _player_puuid(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    data = _as_dict(value)
+    for key in ("puuid", "player_puuid"):
+        candidate = data.get(key)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return ""
+
+
+def _parse_kill_events(raw: dict[str, Any]) -> list[_KillEvent]:
+    raw_kills = raw.get("kills")
+    if not isinstance(raw_kills, list):
+        return []
+    events: list[_KillEvent] = []
+    for index, raw_kill in enumerate(raw_kills):
+        if not isinstance(raw_kill, dict):
+            continue
+        round_id = _as_opt_int(raw_kill.get("round"))
+        if round_id is None:
+            continue
+        killer_puuid = _player_puuid(raw_kill.get("killer"))
+        if not killer_puuid:
+            killer_puuid = _as_str(raw_kill.get("killer_puuid"))
+        victim_puuid = _player_puuid(raw_kill.get("victim"))
+        if not victim_puuid:
+            victim_puuid = _as_str(raw_kill.get("victim_puuid"))
+        if not killer_puuid and not victim_puuid:
+            continue
+        time_ms = _as_opt_int(raw_kill.get("time_in_round_in_ms"))
+        if time_ms is None:
+            time_ms = _as_opt_int(raw_kill.get("kill_time_in_round"))
+        assistants: list[str] = []
+        raw_assistants = raw_kill.get("assistants")
+        if isinstance(raw_assistants, list):
+            for assistant in raw_assistants:
+                puuid = _player_puuid(assistant)
+                if puuid:
+                    assistants.append(puuid)
+        killer_team = _as_str(_as_dict(raw_kill.get("killer")).get("team"))
+        if not killer_team:
+            killer_team = _as_str(raw_kill.get("killer_team"))
+        victim_team = _as_str(_as_dict(raw_kill.get("victim")).get("team"))
+        if not victim_team:
+            victim_team = _as_str(raw_kill.get("victim_team"))
+        events.append(
+            _KillEvent(
+                round_id=round_id,
+                time_ms=time_ms,
+                order=index,
+                killer_puuid=killer_puuid,
+                victim_puuid=victim_puuid,
+                assistant_puuids=tuple(assistants),
+                killer_team=killer_team,
+                victim_team=victim_team,
+            )
+        )
+    return events
+
+
+def _compute_round_stats(
+    raw: dict[str, Any],
+    players: Sequence[PlayerMatchStats],
+    round_count: int,
+) -> dict[str, tuple[float | None, int, int]]:
+    """Compute KAST%, first bloods and first deaths from round kill data."""
+    events = _parse_kill_events(raw)
+    events_by_round: dict[int, list[_KillEvent]] = {}
+    for event in events:
+        events_by_round.setdefault(event.round_id, []).append(event)
+    for round_events in events_by_round.values():
+        if all(event.time_ms is not None for event in round_events):
+            round_events.sort(key=lambda event: (event.time_ms or 0, event.order))
+        else:
+            round_events.sort(key=lambda event: event.order)
+
+    round_ids: list[int] = []
+    round_first_bloods: dict[int, str] = {}
+    raw_rounds = raw.get("rounds")
+    if isinstance(raw_rounds, list):
+        for index, raw_round in enumerate(raw_rounds):
+            round_data = _as_dict(raw_round)
+            round_id = _as_opt_int(round_data.get("id"))
+            if round_id is None:
+                round_id = index
+            if round_id not in round_ids:
+                round_ids.append(round_id)
+            first_blood = _player_puuid(round_data.get("first_blood"))
+            if first_blood:
+                round_first_bloods[round_id] = first_blood
+    if not round_ids:
+        if round_count > 0:
+            round_ids = list(range(round_count))
+        else:
+            round_ids = sorted(events_by_round)
+    known_rounds = set(round_ids)
+    for round_id in sorted(events_by_round):
+        if round_id not in known_rounds:
+            known_rounds.add(round_id)
+            round_ids.append(round_id)
+
+    first_blood_counts: dict[str, int] = {}
+    first_death_counts: dict[str, int] = {}
+    for round_id in round_ids:
+        round_events = events_by_round.get(round_id, [])
+        first_blood = round_first_bloods.get(round_id, "")
+        if round_events:
+            first_kill = round_events[0]
+            if (
+                not first_blood
+                and first_kill.killer_puuid
+                and first_kill.killer_puuid != first_kill.victim_puuid
+            ):
+                first_blood = first_kill.killer_puuid
+            if first_kill.victim_puuid:
+                first_death_counts[first_kill.victim_puuid] = (
+                    first_death_counts.get(first_kill.victim_puuid, 0) + 1
+                )
+        if first_blood:
+            first_blood_counts[first_blood] = (
+                first_blood_counts.get(first_blood, 0) + 1
+            )
+
+    has_kill_data = bool(events)
+    team_by_puuid = {
+        player.puuid: player.team_id
+        for player in players
+        if player.puuid and player.team_id
+    }
+    total_rounds = len(round_ids)
+    results: dict[str, tuple[float | None, int, int]] = {}
+    for player in players:
+        if not player.puuid:
+            continue
+        kast: float | None = None
+        if has_kill_data and total_rounds > 0:
+            contributed = 0
+            for round_id in round_ids:
+                round_events = events_by_round.get(round_id, [])
+                got_kill = any(
+                    event.killer_puuid == player.puuid
+                    for event in round_events
+                )
+                got_assist = any(
+                    player.puuid in event.assistant_puuids
+                    for event in round_events
+                )
+                death_event: _KillEvent | None = None
+                for event in round_events:
+                    if event.victim_puuid == player.puuid:
+                        death_event = event
+                        break
+                survived = death_event is None
+                traded = False
+                if death_event is not None and death_event.killer_puuid:
+                    killer = death_event.killer_puuid
+                    if killer != player.puuid:
+                        death_index = round_events.index(death_event)
+                        death_team = (
+                            death_event.victim_team
+                            or team_by_puuid.get(player.puuid, "")
+                        )
+                        for later in round_events[death_index + 1 :]:
+                            if later.victim_puuid != killer:
+                                continue
+                            avenger = later.killer_puuid
+                            if not avenger or avenger in (killer, player.puuid):
+                                continue
+                            avenger_team = (
+                                later.killer_team
+                                or team_by_puuid.get(avenger, "")
+                            )
+                            if (
+                                death_team
+                                and avenger_team
+                                and avenger_team != death_team
+                            ):
+                                continue
+                            if (
+                                death_event.time_ms is not None
+                                and later.time_ms is not None
+                            ):
+                                elapsed = later.time_ms - death_event.time_ms
+                                if elapsed < 0 or elapsed > _TRADE_WINDOW_MS:
+                                    continue
+                            traded = True
+                            break
+                if got_kill or got_assist or survived or traded:
+                    contributed += 1
+            kast = round(100 * contributed / total_rounds, 1)
+        results[player.puuid] = (
+            kast,
+            first_blood_counts.get(player.puuid, 0),
+            first_death_counts.get(player.puuid, 0),
+        )
+    return results
 
 
 def parse_match(raw: dict[str, Any]) -> MatchSummary | None:
@@ -373,6 +594,20 @@ def parse_match(raw: dict[str, Any]) -> MatchSummary | None:
             if player.performance_score is None
             else player
             for index, player in enumerate(players)
+        ]
+
+    round_stats = _compute_round_stats(raw, players, round_count)
+    if round_stats:
+        players = [
+            replace(
+                player,
+                kast=round_stats[player.puuid][0],
+                first_bloods=round_stats[player.puuid][1],
+                first_deaths=round_stats[player.puuid][2],
+            )
+            if player.puuid in round_stats
+            else player
+            for player in players
         ]
 
     return MatchSummary(

@@ -37,12 +37,14 @@ This bot does not use webhooks. It uses scheduled polling with the free key.
 - Checks recent match history on a schedule and detects new completed games.
 - Filters game modes for the whole server with a checkbox-style menu.
 - Posts one embed per new game with map, mode, result, score, agent, rank,
-  K/D/A, ACS, ADR, Performance Score (0–500), damage, headshot %, and
-  tracker.gg links.
+  K/D/A, ACS, ADR, Performance Score (0–500), KAST, First Bloods,
+  First Deaths, damage, headshot %, and tracker.gg links.
 - Groups a game shared by several tracked members into one post.
-- Adds a funny comment when a player scores above 400 or below 200.
+- Adds a funny comment for extreme Performance Scores. Thresholds and custom
+  per-player comments can be managed from Discord.
 - Mentions a linked Discord member when their game is posted.
-- Saves stats in a local SQLite database for `/track leaderboard`.
+- Saves stats in a local SQLite database for `/track leaderboard`, which only
+  counts Competitive games and medals the top three players.
 - Skips existing games when a player is added, so it does not spam old results.
 - Retries an announcement if sending fails.
 
@@ -57,7 +59,10 @@ This bot does not use webhooks. It uses scheduled polling with the free key.
 | `/track channel channel:#channel` | Manage Server | Set the channel for match result posts. |
 | `/track list` | Everyone | Show tracked players for this server. Private reply. |
 | `/track matches [player] [count]` | Everyone | Show recent stats for a tracked player. Defaults to your linked player. |
-| `/track leaderboard [days]` | Everyone | Show stored stats for tracked players, ranked by ACS. |
+| `/track leaderboard [days]` | Everyone | Show Competitive stats for tracked players, ranked by average Performance Score, then ACS. Top three are medal-marked. |
+| `/track comments thresholds [high_threshold] [low_threshold]` | Manage Server | View or change the comment score thresholds for this server. |
+| `/track comments add player comment tier` | Manage Server | Add a custom high or low comment for a player. |
+| `/track comments remove player [tier] [comment]` | Manage Server | Remove custom comments for a player. |
 | `/track status` | Everyone | Show the channel, poll interval, last poll, and data source. Private reply. |
 
 `region` choices: `na`, `eu`, `ap`, `kr`, `br`, `latam`. `platform` choices:
@@ -230,11 +235,14 @@ is ranked by average Performance Score, then ACS.
 ## Funny comments
 
 The bot reads `comments.txt` on each result post. You can change the file while
-the bot runs. A player with a score **above 400** gets a line from `[high]`. A
-player with a score **below 200** gets a line from `[low]`. Change the limits
-in the `[settings]` section.
+the bot runs. A player with a score **above** the high threshold gets a line
+from `[high]`. A player with a score **below** the low threshold gets a line
+from `[low]`. Change the limits in the `[settings]` section or per server with
+`/track comments thresholds`. Custom player comments can be added and removed
+in Discord with `/track comments add` and `/track comments remove`.
 
-For personal comments, add a section for one Discord user or one Riot ID:
+For personal comments in the file, add a section for one Discord user or one
+Riot ID:
 
 ```ini
 [member:123456789012345678:high]

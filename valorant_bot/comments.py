@@ -4,6 +4,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -186,3 +187,57 @@ def load_comments(path: str | Path) -> CommentBook:
         )
         return default_comment_book()
     return parse_comments(text)
+
+
+def apply_guild_comments(
+    book: CommentBook,
+    *,
+    high_threshold: int | None = None,
+    low_threshold: int | None = None,
+    player_comments: Iterable[Any] = (),
+) -> CommentBook:
+    """Overlay server-specific thresholds and player comments from Discord."""
+    grouped: dict[str, dict[str, list[str]]] = {}
+    for item in player_comments:
+        if isinstance(item, dict):
+            riot_key = item.get("riot_key")
+            tier = item.get("tier")
+            comment = item.get("comment")
+        else:
+            riot_key = getattr(item, "riot_key", None)
+            tier = getattr(item, "tier", None)
+            comment = getattr(item, "comment", None)
+        if not isinstance(riot_key, str) or not riot_key:
+            continue
+        if not isinstance(tier, str) or not isinstance(comment, str):
+            continue
+        tier = tier.strip().lower()
+        comment = comment.strip()
+        if tier not in ("high", "low") or not comment:
+            continue
+        pool = grouped.setdefault(
+            riot_key.strip().casefold(), {"high": [], "low": []}
+        )
+        pool[tier].append(comment)
+
+    players = dict(book.players)
+    for key, pool in grouped.items():
+        existing = players.get(key)
+        players[key] = CommentPool(
+            high=tuple(pool["high"])
+            + (existing.high if existing is not None else ()),
+            low=tuple(pool["low"])
+            + (existing.low if existing is not None else ()),
+        )
+    return CommentBook(
+        high=book.high,
+        low=book.low,
+        members=dict(book.members),
+        players=players,
+        high_threshold=book.high_threshold
+        if high_threshold is None
+        else max(0, min(500, int(high_threshold))),
+        low_threshold=book.low_threshold
+        if low_threshold is None
+        else max(0, min(500, int(low_threshold))),
+    )
