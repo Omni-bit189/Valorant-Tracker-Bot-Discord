@@ -6,6 +6,7 @@ from typing import Awaitable, Callable
 
 import discord
 from discord.ext import commands
+from discord.utils import MISSING
 
 from valorant_bot.cogs.tracker import TrackerCog
 from valorant_bot.config import ConfigError, Settings, load_settings
@@ -56,15 +57,19 @@ async def run_with_startup_retry(
             if not is_temporary_login_block(exc):
                 raise
             bot.login_status = "retrying"
+            first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
             logger.warning(
                 "Discord login is blocked for now (%.200s). Waiting %d s, then trying again.",
-                exc,
+                first_line,
                 int(delay),
             )
             try:
                 await bot.http.close()
             except Exception:
                 logger.debug("Could not close the HTTP session.", exc_info=True)
+            # Closing the session also closes the shared connector, and the
+            # next login would fail with "Session is closed". Use a new one.
+            bot.http.connector = MISSING
             await sleep(delay)
             delay = min(delay * 2, max_delay)
 

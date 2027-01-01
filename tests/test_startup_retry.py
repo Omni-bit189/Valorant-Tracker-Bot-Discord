@@ -4,6 +4,7 @@ import asyncio
 
 import aiohttp
 import discord
+from discord.utils import MISSING
 
 from bot import is_temporary_login_block, run_with_startup_retry
 from valorant_bot.health import start_health_server
@@ -12,9 +13,11 @@ from valorant_bot.health import start_health_server
 class FakeHTTP:
     def __init__(self) -> None:
         self.closed = 0
+        self.connector = "old-connector"
 
     async def close(self) -> None:
         self.closed += 1
+        self.connector = "closed-connector"
 
 
 class FakeBot:
@@ -62,6 +65,7 @@ def test_retry_waits_and_keeps_bot_alive():
         assert bot.attempts == 3
         assert delays == [1, 2]
         assert bot.http.closed == 2
+        assert bot.http.connector is MISSING
         assert bot.login_status == "starting"
 
     asyncio.run(run())
