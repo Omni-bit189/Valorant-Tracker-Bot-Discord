@@ -13,8 +13,11 @@ logger = logging.getLogger(__name__)
 async def _health(request: web.Request) -> web.Response:
     bot = request.app.get("bot")
     user = getattr(bot, "user", None)
+    if user:
+        return web.json_response({"status": "ok", "bot": str(user)})
+    retrying = getattr(bot, "login_status", None) == "retrying"
     return web.json_response(
-        {"status": "ok", "bot": str(user) if user else "starting"}
+        {"status": "retrying" if retrying else "ok", "bot": "starting"}
     )
 
 
